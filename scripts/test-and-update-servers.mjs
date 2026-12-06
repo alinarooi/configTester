@@ -17,6 +17,7 @@ const CF_ALL_URL = requireEnv("CF_ALL_URL");
 const CF_UPDATE_URL = requireEnv("CF_UPDATE_URL");
 
 const CONCURRENCY = Number(process.env.CONCURRENCY || 20);
+const SSTP_CONCURRENCY = Number(process.env.SSTP_CONCURRENCY || 5);
 const TEST_TIMEOUT_MS = Number(process.env.TEST_TIMEOUT_MS || 5000);
 const MIN_KEEP_RATIO = Number(process.env.MIN_KEEP_RATIO || 0.5);
 const SSTP_TIMEOUT_MS = Number(process.env.SSTP_TIMEOUT_MS || 30000);
@@ -42,7 +43,7 @@ async function fetchCloudflareServers(url) {
 
   return arr
     .map((o, i) => {
-      const address = String(o.address || o.uri || "").trim();
+      const address = String(o.address || o.uri || o.link || "").trim();
       const rawPort = String(o.port ?? "443").trim();
       const numericPort = Number(rawPort) || 443;
       const protocol = String(o.protocol || "softether_tcp").trim();
@@ -59,34 +60,40 @@ async function fetchCloudflareServers(url) {
         icon: String(o.icon || "").trim(),
       };
     })
-    .filter(s => s.address.length > 0);
+    .filter((s) => s.address.length > 0);
 }
 
 // =====================================================================
-// Cloudflare - UPDATE (با محافظ امنیتی برای جلوگیری از حذف کل سرورها)
+// Cloudflare - UPDATE (جایگزینی لیست سرورها با حذف ناسالم‌ها + محافظ امنیتی)
 // =====================================================================
-async function uploadToCloudflare(url, newServers, existingServersCount) {
-  if (!Array.isArray(newServers)) {
+async function uploadToCloudflare(url, healthyServers, existingServersCount) {
+  if (!Array.isArray(healthyServers)) {
     throw new Error("لیست نهایی آرایه نیست.");
   }
 
-  if (existingServersCount > 10 && newServers.length < existingServersCount * MIN_KEEP_RATIO) {
-    console.warn(`⚠️ هشدار امنیتی: تعداد سرورهای سالم (${newServers.length}) کمتر از حد مجاز نسبت به قبلی‌ها (${existingServersCount}) است. آپدیت لغو شد تا سرورها پاک نشوند.`);
+  if (
+    existingServersCount > 10 &&
+    healthyServers.length < existingServersCount * MIN_KEEP_RATIO
+  ) {
+    console.warn(
+      `⚠️ هشدار امنیتی: تعداد سرورهای سالم (${healthyServers.length}) کمتر از حد مجاز نسبت به قبلی‌ها (${existingServersCount}) است. آپدیت لغو شد تا سرورها پاک نشوند.`
+    );
     return;
   }
 
-  const body = newServers.map((s, index) => ({
+  const nowSec = Math.floor(Date.now() / 1000);
+  const serversPayload = healthyServers.map((s, index) => ({
     id: String(index),
     address: String(s.address || "").trim(),
-    port: String(s.port || 443),
+    port: Number(s.port) || 443,
     protocol: String(s.protocol || "softether_tcp").trim(),
     operator: String(s.operator || "").trim(),
     country: String(s.country || "Unknown").trim(),
     icon: String(s.icon || "").trim(),
     ok: true,
     reason: "ok",
-    ms: s.ping || 0,
-    tested_at: Math.floor(Date.now() / 1000)
+    ms: Number.isFinite(Number(s.ping)) ? Number(s.ping) : 0,
+    tested_at: nowSec,
   }));
 
   const res = await fetch(url, {
@@ -94,24 +101,29 @@ async function uploadToCloudflare(url, newServers, existingServersCount) {
     headers: {
       "content-type": "application/json",
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      mode: "replace",
+      servers: serversPayload,
+    }),
     signal: AbortSignal.timeout(30000),
   });
 
   const responseText = await res.text();
 
   if (!res.ok) {
-    throw new Error(`Cloudflare update HTTP ${res.status}: ${responseText.slice(0, 500)}`);
+    throw new Error(
+      `Cloudflare update HTTP ${res.status}: ${responseText.slice(0, 500)}`
+    );
   }
 
-  console.log(`☁️ Cloudflare با موفقیت آپدیت شد: ${body.length} سرور`);
+  console.log(`☁️ Cloudflare با موفقیت آپدیت شد: ${serversPayload.length} سرور سالم باقی ماند.`);
 }
 
 // =====================================================================
 // SoftEther TCP Probe Tester
 // =====================================================================
 function testSoftEtherTcp(ip, port, timeoutMs = TEST_TIMEOUT_MS) {
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     const start = Date.now();
     const socket = new net.Socket();
     let settled = false;
@@ -153,9 +165,13 @@ async function testAllSoftEther(servers, concurrency) {
 
       if (ping !== null) {
         healthy.push({ ...server, ping, protocol: "softether_tcp" });
-        console.log(`✅ [SoftEther] سالم (${ping}ms): ${address}:${port} [operator=${server.operator}]`);
+        console.log(
+          `✅ [SoftEther] سالم (${ping}ms): ${address}:${port} [operator=${server.operator}]`
+        );
       } else {
-        console.log(`❌ [SoftEther] ناسالم: ${address}:${port} [operator=${server.operator}]`);
+        console.log(
+          `❌ [SoftEther] ناسالم (حذف می‌شود): ${address}:${port} [operator=${server.operator}]`
+        );
       }
     }
   }
@@ -175,7 +191,7 @@ async function testAllSoftEther(servers, concurrency) {
 // SSTP Handshake Tester
 // =====================================================================
 function testSstpHandshake(host, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     let settled = false;
     let buffer = "";
     const start = Date.now();
@@ -188,7 +204,7 @@ function testSstpHandshake(host, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
       timeout: timeoutMs,
     });
 
-    const finish = ok => {
+    const finish = (ok) => {
       if (settled) return;
       settled = true;
       socket.destroy();
@@ -204,7 +220,7 @@ function testSstpHandshake(host, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
       socket.write(req);
     });
 
-    socket.on("data", chunk => {
+    socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       if (buffer.includes("HTTP/1.1 200") || buffer.includes("HTTP/1.0 200")) {
         finish(true);
@@ -228,13 +244,18 @@ async function testAllSstp(servers, concurrency) {
 
       const server = servers[i];
       const host = server.address;
-      const ping = await testSstpHandshake(host, server.port);
+      const port = Number(server.port) || 443;
+      const ping = await testSstpHandshake(host, port);
 
       if (ping !== null) {
         healthy.push({ ...server, ping, protocol: "sstp" });
-        console.log(`✅ [SSTP] سالم (${ping}ms): ${host}:${server.port} [operator=${server.operator}]`);
+        console.log(
+          `✅ [SSTP] سالم (${ping}ms): ${host}:${port} [operator=${server.operator}]`
+        );
       } else {
-        console.log(`❌ [SSTP] ناسالم: ${host}:${server.port} [operator=${server.operator}]`);
+        console.log(
+          `❌ [SSTP] ناسالم (حذف می‌شود): ${host}:${port} [operator=${server.operator}]`
+        );
       }
     }
   }
@@ -270,25 +291,26 @@ async function main() {
     return;
   }
 
-  // تفکیک سرورها بر اساس پروتکل ذخیره شده در ورکر
-  const softetherServers = servers.filter(s => s.protocol === "softether_tcp" || !s.protocol);
-  const sstpServers = servers.filter(s => s.protocol === "sstp");
+  const softetherServers = servers.filter(
+    (s) => s.protocol === "softether_tcp" || !s.protocol
+  );
+  const sstpServers = servers.filter((s) => s.protocol === "sstp");
 
-  console.log(`📊 تفکیک برای تست: ${softetherServers.length} SoftEther و ${sstpServers.length} SSTP`);
+  console.log(
+    `📊 تفکیک برای تست: ${softetherServers.length} SoftEther و ${sstpServers.length} SSTP`
+  );
 
-  // تست همزمان سرورها با پورت و پروتکل خودشان
   console.log("🧪 در حال تست سرورهای SoftEther...");
   const healthySoftEther = await testAllSoftEther(softetherServers, CONCURRENCY);
 
   console.log("🧪 در حال تست سرورهای SSTP...");
-  const healthySstp = await testAllSstp(sstpServers, 5);
+  const healthySstp = await testAllSstp(sstpServers, SSTP_CONCURRENCY);
 
-  const allHealthyServers = [
-    ...healthySoftEther,
-    ...healthySstp
-  ];
+  const allHealthyServers = [...healthySoftEther, ...healthySstp];
 
-  console.log(`🎉 کل سرورهای سالم نهایی جهت آپدیت به ورکر: ${allHealthyServers.length} از ${servers.length}`);
+  console.log(
+    `🎉 کل سرورهای سالم نهایی جهت نگهداری در ورکر: ${allHealthyServers.length} از ${servers.length}`
+  );
 
   try {
     await uploadToCloudflare(CF_UPDATE_URL, allHealthyServers, servers.length);
@@ -300,7 +322,7 @@ async function main() {
   console.log("✅ عملیات تست و بروزرسانی با موفقیت به پایان رسید.");
 }
 
-main().catch(err => {
+main().catch((err) => {
   console.error("❌ خطای ناشناخته:", err);
   process.exit(1);
 });
