@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import tls from "node:tls";
 import net from "node:net";
+import crypto from "node:crypto";
 
 function requireEnv(name) {
   const value = process.env[name];
@@ -21,6 +22,32 @@ const SSTP_CONCURRENCY = Number(process.env.SSTP_CONCURRENCY || 5);
 const TEST_TIMEOUT_MS = Number(process.env.TEST_TIMEOUT_MS || 5000);
 const MIN_KEEP_RATIO = Number(process.env.MIN_KEEP_RATIO || 0.5);
 const SSTP_TIMEOUT_MS = Number(process.env.SSTP_TIMEOUT_MS || 30000);
+
+function isIpv4OrIpv6(str) {
+  return net.isIP(str) !== 0;
+}
+
+function resolveSstpHostname(rawServer) {
+  const candidates = [
+    rawServer.full_host,
+    rawServer.host_name,
+    rawServer.hostname,
+    rawServer.address,
+  ]
+    .map((v) => String(v || "").trim())
+    .filter(Boolean);
+
+  for (const cand of candidates) {
+    if (!isIpv4OrIpv6(cand)) {
+      if (cand.startsWith("public-vpn") && !cand.includes(".")) {
+        return `${cand}.opengw.net`;
+      }
+      return cand;
+    }
+  }
+
+  return candidates[0] || "";
+}
 
 // =====================================================================
 // Cloudflare - GET (دریافت لیست سرورها از ورکر کلودفلر)
@@ -44,6 +71,7 @@ async function fetchCloudflareServers(url) {
   return arr
     .map((o, i) => {
       const address = String(o.address || o.uri || o.link || "").trim();
+      const hostname = resolveSstpHostname(o);
       const rawPort = String(o.port ?? "443").trim();
       const numericPort = Number(rawPort) || 443;
       const protocol = String(o.protocol || "softether_tcp").trim();
@@ -52,6 +80,7 @@ async function fetchCloudflareServers(url) {
       return {
         id: String(o.id ?? i),
         address,
+        hostname,
         port: numericPort,
         protocol,
         operator,
@@ -60,7 +89,7 @@ async function fetchCloudflareServers(url) {
         icon: String(o.icon || "").trim(),
       };
     })
-    .filter((s) => s.address.length > 0);
+    .filter((s) => s.address.length > 0 || s.hostname.length > 0);
 }
 
 // =====================================================================
@@ -84,7 +113,8 @@ async function uploadToCloudflare(url, healthyServers, existingServersCount) {
   const nowSec = Math.floor(Date.now() / 1000);
   const serversPayload = healthyServers.map((s, index) => ({
     id: String(index),
-    address: String(s.address || "").trim(),
+    address: String(s.address || s.hostname || "").trim(),
+    full_host: String(s.hostname || s.address || "").trim(),
     port: Number(s.port) || 443,
     protocol: String(s.protocol || "softether_tcp").trim(),
     operator: String(s.operator || "").trim(),
@@ -116,7 +146,9 @@ async function uploadToCloudflare(url, healthyServers, existingServersCount) {
     );
   }
 
-  console.log(`☁️ Cloudflare با موفقیت آپدیت شد: ${serversPayload.length} سرور سالم باقی ماند.`);
+  console.log(
+    `☁️ Cloudflare با موفقیت آپدیت شد: ${serversPayload.length} سرور سالم باقی ماند.`
+  );
 }
 
 // =====================================================================
@@ -188,21 +220,18 @@ async function testAllSoftEther(servers, concurrency) {
 }
 
 // =====================================================================
-// SSTP Handshake Tester
+// SSTP Handshake Tester (با استفاده از hostname و SNI)
 // =====================================================================
-function testSstpHandshake(host, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
+function testSstpHandshake(hostname, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
   return new Promise((resolve) => {
+    if (!hostname) {
+      resolve(null);
+      return;
+    }
+
     let settled = false;
     let buffer = "";
     const start = Date.now();
-
-    const socket = tls.connect({
-      host,
-      port,
-      servername: host,
-      rejectUnauthorized: false,
-      timeout: timeoutMs,
-    });
 
     const finish = (ok) => {
       if (settled) return;
@@ -211,25 +240,43 @@ function testSstpHandshake(host, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
       resolve(ok ? Date.now() - start : null);
     };
 
+    const socket = tls.connect({
+      host: hostname,
+      port,
+      servername: isIpv4OrIpv6(hostname) ? undefined : hostname,
+      rejectUnauthorized: false,
+      timeout: timeoutMs,
+    });
+
     socket.on("secureConnect", () => {
       const guid = "BA195980-CD49-458b-9E23-C84EE0ADCD75";
+      const correlationId = `{${crypto.randomUUID()}}`;
       const req =
         `SSTP_DUPLEX_POST /sra_{${guid}} HTTP/1.1\r\n` +
-        `Content-Length: 18446744073709551615\r\n` +
-        `Host: ${host}\r\n\r\n`;
+        `Host: ${hostname}\r\n` +
+        `SSTPCORRELATIONID: ${correlationId}\r\n` +
+        `Content-Length: 0\r\n\r\n`;
       socket.write(req);
     });
 
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
-      if (buffer.includes("HTTP/1.1 200") || buffer.includes("HTTP/1.0 200")) {
+      if (
+        buffer.includes("HTTP/1.1 200") ||
+        buffer.includes("HTTP/1.0 200") ||
+        buffer.includes("SSTP_DUPLEX_POST")
+      ) {
         finish(true);
       }
     });
 
     socket.on("error", () => finish(false));
     socket.on("timeout", () => finish(false));
-    socket.on("end", () => finish(false));
+    socket.on("end", () => {
+      const has200 =
+        buffer.includes("HTTP/1.1 200") || buffer.includes("HTTP/1.0 200");
+      finish(has200);
+    });
   });
 }
 
@@ -243,18 +290,18 @@ async function testAllSstp(servers, concurrency) {
       if (i >= servers.length) return;
 
       const server = servers[i];
-      const host = server.address;
+      const targetHost = server.hostname || server.address;
       const port = Number(server.port) || 443;
-      const ping = await testSstpHandshake(host, port);
+      const ping = await testSstpHandshake(targetHost, port, SSTP_TIMEOUT_MS);
 
       if (ping !== null) {
         healthy.push({ ...server, ping, protocol: "sstp" });
         console.log(
-          `✅ [SSTP] سالم (${ping}ms): ${host}:${port} [operator=${server.operator}]`
+          `✅ [SSTP] سالم (${ping}ms): ${targetHost}:${port} [operator=${server.operator}]`
         );
       } else {
         console.log(
-          `❌ [SSTP] ناسالم (حذف می‌شود): ${host}:${port} [operator=${server.operator}]`
+          `❌ [SSTP] ناسالم (حذف می‌شود): ${targetHost}:${port} [operator=${server.operator}]`
         );
       }
     }
