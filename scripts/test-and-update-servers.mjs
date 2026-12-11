@@ -295,7 +295,7 @@ function buildSstpCallConnectPacket() {
   attr.writeUInt16BE(0x0001, 1); // SSTP_ATTRIB_ENCAPSULATED_PROTOCOL_ID
   attr.writeUInt16BE(8, 3);
   attr.writeUInt16BE(0x0001, 5); // PPP
-  attr.writeUInt16BE(0x0000, 7);
+  attr.writeUInt8(0x00, 7);
 
   const totalLength = 8 + attr.length; // 16 bytes
   const pkt = Buffer.alloc(totalLength);
