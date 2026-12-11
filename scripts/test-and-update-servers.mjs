@@ -18,7 +18,8 @@ const CONCURRENCY = Number(process.env.CONCURRENCY || 20);
 const SSTP_CONCURRENCY = Number(process.env.SSTP_CONCURRENCY || 5);
 const TEST_TIMEOUT_MS = Number(process.env.TEST_TIMEOUT_MS || 5000);
 const MIN_KEEP_RATIO = Number(process.env.MIN_KEEP_RATIO || 0.5);
-const SSTP_TIMEOUT_MS = Number(process.env.SSTP_TIMEOUT_MS || 25000);
+// طبق مشخصات MS-SSTP سرور تا ۶۰ ثانیه فرصت پاسخ دادن داره؛ این مقدار رو هم‌راستا با اسپک بالا بردیم.
+const SSTP_TIMEOUT_MS = Number(process.env.SSTP_TIMEOUT_MS || 60000);
 
 function isIpv4OrIpv6(str) {
   return net.isIP(str) !== 0;
@@ -288,27 +289,18 @@ async function testAllSoftEther(servers, concurrency) {
 
 // =====================================================================
 // SSTP Handshake Tester (با فریم باینری SSTP و SNI)
+//
+// اصلاحات نسبت به نسخه‌ی قبلی، طبق مشخصات رسمی MS-SSTP
+// (https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp):
+//   ۱) Content-Length باید مقدار ویژه‌ی ULONGLONG_MAX باشه، نه 0.
+//      مقدار 0 باعث می‌شه خیلی از سرورها اصلاً این رو SSTP تشخیص ندن و
+//      هیچ پاسخی نفرستن -> دقیقاً همون timeout یکنواختی که روی تقریباً
+//      همه‌ی سرورها می‌دیدید.
+//   ۲) مسیر درخواست باید با "/" تموم بشه: /sra_{GUID}/
+//   ۳) چون فقط داریم سلامت هندشیک رو می‌سنجیم، دیگه نیازی به ارسال
+//      بسته‌ی باینری CALL_CONNECT نیست؛ طبق اسپک هم باید اول منتظر
+//      پاسخ 200 از سرور بمونیم، نه اینکه بلافاصله پشت سرش بفرستیمش.
 // =====================================================================
-function buildSstpCallConnectPacket() {
-  const attr = Buffer.alloc(8);
-  attr.writeUInt8(0x00, 0);
-  attr.writeUInt16BE(0x0001, 1); // SSTP_ATTRIB_ENCAPSULATED_PROTOCOL_ID
-  attr.writeUInt16BE(8, 3);
-  attr.writeUInt16BE(0x0001, 5); // PPP
-  attr.writeUInt8(0x00, 7);
-
-  const totalLength = 8 + attr.length; // 16 bytes
-  const pkt = Buffer.alloc(totalLength);
-  pkt.writeUInt8(0x10, 0); // SSTP Version 1.0
-  pkt.writeUInt8(0x01, 1); // Control packet
-  pkt.writeUInt16BE(0x0001, 2); // SSTP_MSG_CALL_CONNECT
-  pkt.writeUInt16BE(totalLength, 4);
-  pkt.writeUInt16BE(1, 6);
-  attr.copy(pkt, 8);
-
-  return pkt;
-}
-
 function isValidSstpResponse(buf) {
   if (!buf || buf.length === 0) return false;
   const text = buf.toString("latin1");
@@ -328,6 +320,7 @@ function testSstpHandshake(hostname, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
     }
 
     let settled = false;
+    let sawSecureConnect = false;
     const chunks = [];
     const start = Date.now();
 
@@ -351,18 +344,18 @@ function testSstpHandshake(hostname, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
     });
 
     socket.on("secureConnect", () => {
+      sawSecureConnect = true;
       const guid = "BA195980-CD49-458b-9E23-C84EE0ADCD75";
       const correlationId = `{${crypto.randomUUID()}}`;
 
+      // توجه: اسلش انتهایی مسیر و مقدار صحیح Content-Length هر دو طبق اسپک الزامی‌اند.
       const httpReq =
-        `SSTP_DUPLEX_POST /sra_{${guid}} HTTP/1.1\r\n` +
+        `SSTP_DUPLEX_POST /sra_{${guid}}/ HTTP/1.1\r\n` +
         `Host: ${cleanHost}\r\n` +
         `SSTPCORRELATIONID: ${correlationId}\r\n` +
-        `Content-Length: 0\r\n\r\n`;
+        `Content-Length: 18446744073709551615\r\n\r\n`;
 
-      socket.write(httpReq, "utf8", () => {
-        socket.write(buildSstpCallConnectPacket());
-      });
+      socket.write(httpReq);
     });
 
     socket.on("data", (chunk) => {
@@ -374,11 +367,13 @@ function testSstpHandshake(hostname, port = 443, timeoutMs = SSTP_TIMEOUT_MS) {
     });
 
     socket.on("error", (err) => {
-      finish(false, err?.code || err?.message || "tls_error");
+      const code = err?.code || err?.message || "tls_error";
+      // اگه حتی TLS handshake هم کامل نشده، یعنی مشکل شبکه/پورته نه پروتکل SSTP.
+      finish(false, sawSecureConnect ? code : `tls_handshake_failed:${code}`);
     });
 
     socket.on("timeout", () => {
-      finish(false, "timeout");
+      finish(false, sawSecureConnect ? "timeout_after_tls" : "timeout_before_tls");
     });
 
     socket.on("end", () => {
